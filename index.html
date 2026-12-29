@@ -1,0 +1,1132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>procedural floral heart</title>
+<style>
+  html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden;
+    -webkit-tap-highlight-color:transparent;touch-action:none;}
+  #gl{position:fixed;inset:0;width:100%;height:100%;display:block;background:#000;}
+  #code{
+    position:fixed;left:0;right:0;bottom:0;
+    height:40vh;height:40svh;
+    pointer-events:none;overflow:hidden;
+    -webkit-mask-image:linear-gradient(to bottom, transparent 0%, rgba(0,0,0,.18) 7%, rgba(0,0,0,.75) 16%, #000 30%, #000 100%);
+    mask-image:linear-gradient(to bottom, transparent 0%, rgba(0,0,0,.18) 7%, rgba(0,0,0,.75) 16%, #000 30%, #000 100%);
+    contain:strict;
+  }
+  #inner{
+    position:absolute;left:0;top:0;width:100%;
+    will-change:transform;
+    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Courier New", monospace;
+    font-size:13px; line-height:26px; letter-spacing:0;
+    font-variant-ligatures:none;
+    white-space:pre;
+    padding-left:5.5vw;
+    box-sizing:border-box;
+    color:#c9cedb;
+    text-shadow:0 0 14px rgba(255,70,110,.13), 0 0 26px rgba(70,120,255,.10);
+  }
+  #inner .l{display:block;}
+  #inner .n{display:inline-block;width:2.6ch;text-align:right;margin-right:1.6ch;color:#4d5a70;}
+  #inner .k{color:#f4516e;}
+  #inner .f{color:#6f9be8;}
+  #inner .c{color:#7186a8;}
+  #inner .p{color:#9aa3b4;}
+  #inner .d{color:#7e8798;}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="code"><div id="inner"></div></div>
+<script>
+"use strict";
+window.__err = null;
+window.addEventListener("error", e => { window.__err = String(e.message) + " @" + e.lineno; });
+
+/* ------------------------------------------------------------------ *
+ *  procedural floral heart
+ *  one heart SDF, surfacing with flowers, recursed by 1/24 inside the
+ *  aorta. the camera falls through one heart into the next, and the
+ *  loop closes exactly because every frame of the fall is a similarity
+ *  transform of the frame one level down.
+ * ------------------------------------------------------------------ */
+
+/* ---------------- math ---------------- */
+const V3 = {
+  sub:(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],
+  add:(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]],
+  mul:(a,s)=>[a[0]*s,a[1]*s,a[2]*s],
+  dot:(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],
+  cross:(a,b)=>[a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]],
+  len:a=>Math.hypot(a[0],a[1],a[2]),
+  norm:a=>{const l=Math.hypot(a[0],a[1],a[2])||1;return [a[0]/l,a[1]/l,a[2]/l];}
+};
+function lookAt(eye, center, up){
+  const z = V3.norm(V3.sub(eye, center));
+  let x = V3.cross(up, z); const xl = V3.len(x);
+  x = xl < 1e-6 ? [1,0,0] : V3.mul(x, 1/xl);
+  const y = V3.cross(z, x);
+  return new Float32Array([
+    x[0], y[0], z[0], 0,
+    x[1], y[1], z[1], 0,
+    x[2], y[2], z[2], 0,
+    -V3.dot(x,eye), -V3.dot(y,eye), -V3.dot(z,eye), 1
+  ]);
+}
+function perspective(fovy, aspect, near, far, yShift){
+  const f = 1/Math.tan(fovy/2);
+  const o = new Float32Array(16);
+  o[0] = f/aspect; o[5] = f;
+  o[10] = near/(far-near);
+  o[11] = -1;
+  o[14] = far*near/(far-near);
+  o[9] = -yShift;              // shift content up/down in ndc
+  return o;
+}
+const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+const mix=(a,b,t)=>a+(b-a)*t;
+const smoothstep=(e0,e1,x)=>{const t=clamp((x-e0)/(e1-e0),0,1);return t*t*(3-2*t);};
+
+/* ---------------- the heart, as a signed distance field ---------------- */
+function sdEllipsoid(px,py,pz, rx,ry,rz){
+  const k0 = Math.hypot(px/rx, py/ry, pz/rz);
+  const k1 = Math.hypot(px/(rx*rx), py/(ry*ry), pz/(rz*rz));
+  return k0*(k0-1)/k1;
+}
+function smin(a,b,k){ const h = clamp(0.5 + 0.5*(b-a)/k, 0, 1); return b + (a-b)*h - k*h*(1-h); }
+function smax(a,b,k){ const h = clamp(0.5 - 0.5*(b-a)/k, 0, 1); return b + (a-b)*h + k*h*(1-h); }
+
+// heart: a few rooms and a few roads.  the aorta leans toward the viewer,
+// so the fall goes down it at an angle instead of straight down.
+const AX = [0.0, 0.866, 0.5];          // the aorta axis, unit length
+const MOUTH = [0.0, 0.640, 0.370];     // where the aorta opens
+function heartSDF(x,y,z){
+  // the ventricle
+  let d = sdEllipsoid(x, y-0.04, z, 0.615, 0.60, 0.50);
+  d = smin(d, sdEllipsoid(x-0.01, y+0.32, z, 0.505, 0.46, 0.44), 0.26);
+  d = smin(d, sdEllipsoid(x+0.03, y+0.70, z, 0.300, 0.34, 0.29), 0.24);
+  d = smin(d, sdEllipsoid(x+0.04, y+0.93, z-0.01, 0.155, 0.20, 0.16), 0.18);
+  // the two upper rooms
+  d = smin(d, sdEllipsoid(x+0.315, y-0.415, z-0.01, 0.315, 0.285, 0.315), 0.16);
+  d = smin(d, sdEllipsoid(x-0.295, y-0.395, z-0.01, 0.300, 0.270, 0.300), 0.16);
+  // the aorta, along its own leaning axis
+  const w = y*AX[1] + z*AX[2];
+  const v = -y*AX[2] + z*AX[1];
+  d = smin(d, sdEllipsoid(x, v, w-0.46, 0.175, 0.165, 0.190), 0.13);
+  // a shaft down the middle, so the fall has somewhere to go
+  const rad = 0.140 + 0.045*smoothstep(-0.2,0.6,w);
+  const shaft = Math.max(Math.hypot(x, v) - rad, Math.max(w-0.66, -0.34-w));
+  d = smax(d, -shaft, 0.04);
+  return d;
+}
+function heartGrad(x,y,z,e){
+  e = e || 0.002;
+  const dx = heartSDF(x+e,y,z)-heartSDF(x-e,y,z);
+  const dy = heartSDF(x,y+e,z)-heartSDF(x,y-e,z);
+  const dz = heartSDF(x,y,z+e)-heartSDF(x,y,z-e);
+  const l = Math.hypot(dx,dy,dz)||1;
+  return [dx/l, dy/l, dz/l];
+}
+
+/* ---------------- surface nets: mesh the heart once ---------------- */
+function buildMesh(){
+  const bx=[-0.95,0.95], by=[-1.18,0.95], bz=[-0.70,0.70];
+  const h = 0.030;
+  const nx = Math.ceil((bx[1]-bx[0])/h)+1, ny = Math.ceil((by[1]-by[0])/h)+1, nz = Math.ceil((bz[1]-bz[0])/h)+1;
+  const field = new Float32Array(nx*ny*nz);
+  const gi=(i,j,k)=> (k*ny + j)*nx + i;
+  for(let k=0;k<nz;k++){
+    const z = bz[0]+k*h;
+    for(let j=0;j<ny;j++){
+      const y = by[0]+j*h;
+      for(let i=0;i<nx;i++){ field[gi(i,j,k)] = heartSDF(bx[0]+i*h, y, z); }
+    }
+  }
+  const cx=nx-1, cy=ny-1, cz=nz-1;
+  const cellV = new Int32Array(cx*cy*cz).fill(-1);
+  const ci=(i,j,k)=> (k*cy + j)*cx + i;
+  const pos=[], nrm=[], idx=[];
+  const corners = [[0,0,0],[1,0,0],[1,1,0],[0,1,0],[0,0,1],[1,0,1],[1,1,1],[0,1,1]];
+  const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+  for(let k=0;k<cz;k++) for(let j=0;j<cy;j++) for(let i=0;i<cx;i++){
+    const v=[]; let mask=0;
+    for(let c=0;c<8;c++){ const co=corners[c]; v.push(field[gi(i+co[0], j+co[1], k+co[2])]); if(v[c]<0) mask|=(1<<c); }
+    if(mask===0 || mask===255) continue;
+    let ax=0, ay=0, az=0, n=0;
+    for(const e of edges){
+      const a=v[e[0]], b=v[e[1]];
+      if((a<0)===(b<0)) continue;
+      const t = a/(a-b);
+      const A=corners[e[0]], B=corners[e[1]];
+      ax += A[0]+(B[0]-A[0])*t; ay += A[1]+(B[1]-A[1])*t; az += A[2]+(B[2]-A[2])*t; n++;
+    }
+    if(!n) continue;
+    const px = bx[0]+(i+ax/n)*h, py = by[0]+(j+ay/n)*h, pz = bz[0]+(k+az/n)*h;
+    const g = heartGrad(px,py,pz, h*0.35);
+    cellV[ci(i,j,k)] = pos.length/3;
+    pos.push(px,py,pz); nrm.push(g[0],g[1],g[2]);
+  }
+  const quad=(a,b,c,d)=>{ if(a<0||b<0||c<0||d<0) return; idx.push(a,b,c, a,c,d); };
+  for(let k=1;k<cz;k++) for(let j=1;j<cy;j++) for(let i=0;i<cx;i++){
+    const s0=field[gi(i,j,k)], s1=field[gi(i+1,j,k)];
+    if((s0<0)!==(s1<0)) quad(cellV[ci(i,j-1,k-1)], cellV[ci(i,j,k-1)], cellV[ci(i,j,k)], cellV[ci(i,j-1,k)]);
+  }
+  for(let k=1;k<cz;k++) for(let j=0;j<cy;j++) for(let i=1;i<cx;i++){
+    const s0=field[gi(i,j,k)], s1=field[gi(i,j+1,k)];
+    if((s0<0)!==(s1<0)) quad(cellV[ci(i-1,j,k-1)], cellV[ci(i,j,k-1)], cellV[ci(i,j,k)], cellV[ci(i-1,j,k)]);
+  }
+  for(let k=0;k<cz;k++) for(let j=1;j<cy;j++) for(let i=1;i<cx;i++){
+    const s0=field[gi(i,j,k)], s1=field[gi(i,j,k+1)];
+    if((s0<0)!==(s1<0)) quad(cellV[ci(i-1,j-1,k)], cellV[ci(i,j-1,k)], cellV[ci(i,j,k)], cellV[ci(i-1,j,k)]);
+  }
+  return {pos:new Float32Array(pos), nrm:new Float32Array(nrm), idx:new Uint32Array(idx)};
+}
+
+/* ---------------- small noise, for patches of colour ---------------- */
+function hash3(x,y,z){ let h = x*374761393 + y*668265263 + z*1274126177; h=(h^(h>>13))*1274126177; return ((h^(h>>16))&0x7fffffff)/0x7fffffff; }
+function vnoise(x,y,z){
+  const xi=Math.floor(x), yi=Math.floor(y), zi=Math.floor(z);
+  const xf=x-xi, yf=y-yi, zf=z-zi;
+  const u=xf*xf*(3-2*xf), v=yf*yf*(3-2*yf), w=zf*zf*(3-2*zf);
+  let r=0;
+  for(let k=0;k<2;k++)for(let j=0;j<2;j++)for(let i=0;i<2;i++){
+    const wt=(i?u:1-u)*(j?v:1-v)*(k?w:1-w);
+    r += wt*hash3(xi+i, yi+j, zi+k);
+  }
+  return r;
+}
+function fbm(x,y,z){ return 0.6*vnoise(x,y,z)+0.3*vnoise(x*2.1+7,y*2.1,z*2.1)+0.12*vnoise(x*4.3,y*4.3+3,z*4.3); }
+
+/* ---------------- flowers, on the skin of the heart ---------------- */
+function buildFlowers(count){
+  const out = { pos:[], nrm:[], col:[], meta:[] };
+  const ga = Math.PI*(3-Math.sqrt(5));
+  const COL = {
+    crimson:[0.86,0.055,0.10], red:[0.95,0.13,0.13], deep:[0.60,0.03,0.07],
+    blood:[0.72,0.05,0.09], purple:[0.55,0.16,0.62], violet:[0.42,0.11,0.52],
+    lilac:[0.68,0.36,0.78], white:[0.58,0.60,0.66], silver:[0.44,0.47,0.53],
+    gold:[0.72,0.56,0.14], amber:[0.86,0.62,0.16]
+  };
+  for(let f=0; f<count; f++){
+    // fibonacci directions, jittered, marched in from outside
+    const t = (f+0.5)/count;
+    const y0 = 1 - 2*t;
+    const r0 = Math.sqrt(Math.max(0,1-y0*y0));
+    const th = ga*f + 1.3;
+    let dx = Math.cos(th)*r0, dy = y0, dz = Math.sin(th)*r0;
+    dx += (Math.random()-0.5)*0.10; dy += (Math.random()-0.5)*0.10; dz += (Math.random()-0.5)*0.10;
+    const dl = Math.hypot(dx,dy,dz); dx/=dl; dy/=dl; dz/=dl;
+    // march inward
+    let px = dx*1.55, py = dy*1.55+0.0, pz = dz*1.55;
+    let d = heartSDF(px,py,pz), ok=false, prevD = d, prevP=[px,py,pz];
+    for(let s=0;s<80;s++){
+      d = heartSDF(px,py,pz);
+      if(d < 0){ ok=true; break; }
+      prevD = d; prevP=[px,py,pz];
+      const step = Math.max(d*0.9, 0.012);
+      px -= dx*step; py -= dy*step; pz -= dz*step;
+      if(Math.hypot(px,py,pz) < 0.02) break;
+    }
+    if(!ok) continue;
+    // bisect the crossing
+    let a=1, b=0;
+    for(let s=0;s<14;s++){
+      const m=(a+b)*0.5;
+      const qx=prevP[0]+(px-prevP[0])*m, qy=prevP[1]+(py-prevP[1])*m, qz=prevP[2]+(pz-prevP[2])*m;
+      if(heartSDF(qx,qy,qz) < 0) a=m; else b=m;
+    }
+    const m0=(a+b)*0.5;
+    px = prevP[0]+(px-prevP[0])*m0; py = prevP[1]+(py-prevP[1])*m0; pz = prevP[2]+(pz-prevP[2])*m0;
+    let n = heartGrad(px,py,pz,0.006);
+    // a flower stands a little proud of the skin
+    const lift = 0.018 + Math.random()*0.042;
+    px += n[0]*lift; py += n[1]*lift; pz += n[2]*lift;
+    // colour: the patch decides, then the room decides
+    const patch = fbm(px*2.2+11, py*2.2, pz*2.2);
+    const patch2 = fbm(px*3.4+5, py*3.4, pz*3.4);
+    const upper = smoothstep(-0.02+0.30*patch2, 0.62+0.30*patch2, py);
+    let c;
+    const r = Math.random();
+    if(r < 0.020) c = COL.white;
+    else if(r < 0.032 && py > 0.05) c = COL.silver;
+    else if(patch > 0.72 && py > -0.30 && py < 0.40) c = Math.random()<0.5?[0.55,0.42,0.12]:[0.66,0.46,0.13];
+    else if(Math.random() < upper) c = [mix(COL.purple[0],COL.lilac[0],r)*1.45, mix(COL.purple[1],COL.lilac[1],r)*1.45, mix(COL.purple[2],COL.lilac[2],r)*1.45];
+    else if(py < -0.30) c = Math.random()<0.45?COL.deep:COL.blood;
+    else c = Math.random()<0.4?COL.crimson:COL.red;
+    // scale by the room, so the top is lavender and the belly is red
+    const tint = 0.50 + 0.75*Math.pow(Math.random(),0.8);
+    out.pos.push(px,py,pz);
+    out.nrm.push(n[0],n[1],n[2]);
+    out.col.push(c[0]*tint, c[1]*tint, c[2]*tint);
+    const size = 0.024 + 0.040*Math.pow(Math.random(),0.75);
+    out.meta.push(size, Math.random()*6.283, Math.random());
+  }
+  return {
+    pos:new Float32Array(out.pos), nrm:new Float32Array(out.nrm),
+    col:new Float32Array(out.col), meta:new Float32Array(out.meta),
+    count: out.pos.length/3
+  };
+}
+
+/* ---------------- geometry helpers ---------------- */
+function projectToSurface(p, iters){
+  for(let i=0;i<iters;i++){
+    const d = heartSDF(p[0],p[1],p[2]);
+    const g = heartGrad(p[0],p[1],p[2],0.004);
+    p = [p[0]-g[0]*d, p[1]-g[1]*d, p[2]-g[2]*d];
+  }
+  return p;
+}
+function bez(a,b,c,t){
+  const it=1-t;
+  return [it*it*a[0]+2*it*t*b[0]+t*t*c[0], it*it*a[1]+2*it*t*b[1]+t*t*c[1], it*it*a[2]+2*it*t*b[2]+t*t*c[2]];
+}
+
+/* the crown of stamens rising out of the aorta */
+const E1 = [1,0,0];
+const E2 = [0, AX[2], -AX[1]];
+function axPt(x,y,w){    // a point in the aorta's own frame -> heart space
+  return [ MOUTH[0] + E1[0]*x + E2[0]*y + AX[0]*w,
+           MOUTH[1] + E1[1]*x + E2[1]*y + AX[1]*w,
+           MOUTH[2] + E1[2]*x + E2[2]*y + AX[2]*w ];
+}
+function buildCrown(){
+  const L=[], P=[];
+  const N=112;
+  for(let i=0;i<N;i++){
+    const th = i*2.39996 + 0.6 + (Math.random()-0.5)*0.18;
+    const rr = 0.015 + 0.125*Math.sqrt(Math.random());
+    const b = axPt(Math.cos(th)*rr, Math.sin(th)*rr, -0.04 + Math.random()*0.05);
+    const h  = 0.24 + 0.36*Math.pow(Math.random(),0.85);
+    const sp = 0.03 + 0.26*Math.pow(Math.random(),0.6);
+    const th2 = th + (Math.random()-0.5)*0.6;
+    const tp = axPt(Math.cos(th2)*(rr+sp), Math.sin(th2)*(rr+sp), h);
+    const cp = axPt(Math.cos(th2)*(rr+sp*0.15), Math.sin(th2)*(rr+sp*0.15), h*0.52);
+    const SEG=8;
+    const col=t=>{ const a = smoothstep(0.0,0.70,t); return [ mix(0.02,0.16,a), mix(0.07,0.38,a), mix(0.60,0.95,a) ]; };
+    for(let s=0;s<SEG;s++){
+      const t0=s/SEG, t1=(s+1)/SEG;
+      const p0=bez(b,cp,tp,t0), p1=bez(b,cp,tp,t1);
+      const c0=col(t0), c1=col(t1);
+      L.push(p0[0],p0[1],p0[2], c0[0],c0[1],c0[2]);
+      L.push(p1[0],p1[1],p1[2], c1[0],c1[1],c1[2]);
+    }
+    P.push(tp[0],tp[1],tp[2], 1.0,0.58,0.16, 3.4+Math.random()*3.0);
+  }
+  return {line:new Float32Array(L), point:new Float32Array(P), nPoint:N};
+}
+
+/* the blue lily, sitting in the mouth of the aorta */
+function buildLily(){
+  const T=[];
+  const ring=(n, len, wid, tilt, phase, cRoot, cTip)=>{
+    for(let i=0;i<n;i++){
+      const th = phase + i*2*Math.PI/n + (Math.random()-0.5)*0.05;
+      const dx=Math.cos(th), dz=Math.sin(th);
+      const sx = -dz, sz = dx;
+      const sv = [E1[0]*sx + E2[0]*sz, E1[1]*sx + E2[1]*sz, E1[2]*sx + E2[2]*sz];
+      const SEG=6;
+      const pts=[];
+      for(let s=0;s<=SEG;s++){
+        const t=s/SEG;
+        const r = len*0.34 + len*0.66*Math.pow(t,0.92);
+        const w = r*Math.sin(tilt) + 0.05*Math.sin(t*Math.PI)*Math.cos(tilt) + 0.115;
+        const rr = r*Math.cos(tilt);
+        const p = axPt(dx*rr, dz*rr, w);
+        const wd = wid*Math.pow(Math.sin(Math.PI*Math.pow(t,0.85)),0.7)*(1.0-0.30*t);
+        pts.push([p[0],p[1],p[2], wd, t]);
+      }
+      for(let s=0;s<SEG;s++){
+        const A=pts[s], B=pts[s+1];
+        const a0=[A[0]+sv[0]*A[3],A[1]+sv[1]*A[3],A[2]+sv[2]*A[3]];
+        const a1=[A[0]-sv[0]*A[3],A[1]-sv[1]*A[3],A[2]-sv[2]*A[3]];
+        const b0=[B[0]+sv[0]*B[3],B[1]+sv[1]*B[3],B[2]+sv[2]*B[3]];
+        const b1=[B[0]-sv[0]*B[3],B[1]-sv[1]*B[3],B[2]-sv[2]*B[3]];
+        const ca=[mix(cRoot[0],cTip[0],A[4]),mix(cRoot[1],cTip[1],A[4]),mix(cRoot[2],cTip[2],A[4])];
+        const cb=[mix(cRoot[0],cTip[0],B[4]),mix(cRoot[1],cTip[1],B[4]),mix(cRoot[2],cTip[2],B[4])];
+        T.push(a0[0],a0[1],a0[2], ca[0],ca[1],ca[2]);
+        T.push(a1[0],a1[1],a1[2], ca[0]*0.45,ca[1]*0.45,ca[2]*0.65);
+        T.push(b0[0],b0[1],b0[2], cb[0],cb[1],cb[2]);
+        T.push(a1[0],a1[1],a1[2], ca[0]*0.45,ca[1]*0.45,ca[2]*0.65);
+        T.push(b1[0],b1[1],b1[2], cb[0]*0.45,cb[1]*0.45,cb[2]*0.65);
+        T.push(b0[0],b0[1],b0[2], cb[0],cb[1],cb[2]);
+      }
+    }
+  };
+  ring(14, 0.44, 0.050, 0.18, 0.0,  [0.11,0.21,0.62], [0.02,0.05,0.34]);
+  ring(11, 0.32, 0.042, 0.52, 0.42, [0.17,0.30,0.70], [0.03,0.08,0.40]);
+  ring(7,  0.19, 0.032, 0.95, 0.9,  [0.24,0.40,0.78], [0.05,0.13,0.46]);
+  return new Float32Array(T);
+}
+
+/* roads across the skin: the veins */
+function buildVeins(){
+  const T=[];
+  const SEEDS = [
+    [-0.10, 0.55, 0.62, 1.0,0.10,0.18, 0.0090],
+    [ 0.14, 0.52, 0.60, 0.9,0.10,0.22, 0.0080],
+    [-0.34, 0.40, 0.55, 0.30,0.35,1.00, 0.0075],
+    [ 0.36, 0.34, 0.52, 0.95,0.15,0.30, 0.0070],
+    [ 0.02, 0.30, 0.66, 0.25,0.30,0.95, 0.0065],
+    [-0.20, 0.20, 0.62, 0.85,0.12,0.25, 0.0060],
+    [ 0.24, 0.12, 0.60, 0.35,0.40,1.00, 0.0055]
+  ];
+  for(const sd of SEEDS){
+    let p = projectToSurface([sd[0],sd[1],sd[2]], 6);
+    let dir = V3.norm([(Math.random()-0.5)*0.4, -1, 0.15]);
+    const col = [sd[3],sd[4],sd[5]];
+    const w0 = sd[6];
+    const pts=[];
+    for(let i=0;i<70;i++){
+      const g = heartGrad(p[0],p[1],p[2],0.004);
+      const nrm = g;
+      let tng = V3.sub(dir, V3.mul(nrm, V3.dot(dir,nrm)));
+      tng = V3.norm(tng);
+      p = [p[0]+tng[0]*0.028, p[1]+tng[1]*0.028, p[2]+tng[2]*0.028];
+      p = projectToSurface(p, 3);
+      const nn = heartGrad(p[0],p[1],p[2],0.004);
+      p = [p[0]+nn[0]*0.006, p[1]+nn[1]*0.006, p[2]+nn[2]*0.006];
+      pts.push({p:p.slice(), n:nn.slice(), t:tng, w:w0*0.62*(1.0-0.55*i/70), c:col});
+      dir = V3.norm([tng[0]*0.94 + (Math.random()-0.5)*0.30, tng[1]*0.94 - 0.05, tng[2]*0.94 + (Math.random()-0.5)*0.30]);
+    }
+    for(let i=0;i<pts.length-1;i++){
+      const A=pts[i], B=pts[i+1];
+      const sa = V3.norm(V3.cross(A.n, A.t)), sb = V3.norm(V3.cross(B.n, B.t));
+      const a0=[A.p[0]+sa[0]*A.w, A.p[1]+sa[1]*A.w, A.p[2]+sa[2]*A.w];
+      const a1=[A.p[0]-sa[0]*A.w, A.p[1]-sa[1]*A.w, A.p[2]-sa[2]*A.w];
+      const b0=[B.p[0]+sb[0]*B.w, B.p[1]+sb[1]*B.w, B.p[2]+sb[2]*B.w];
+      const b1=[B.p[0]-sb[0]*B.w, B.p[1]-sb[1]*B.w, B.p[2]-sb[2]*B.w];
+      const ca=A.c, cb=B.c;
+      T.push(a0[0],a0[1],a0[2], ca[0],ca[1],ca[2]);
+      T.push(a1[0],a1[1],a1[2], ca[0]*0.25,ca[1]*0.25,ca[2]*0.25);
+      T.push(b0[0],b0[1],b0[2], cb[0],cb[1],cb[2]);
+      T.push(a1[0],a1[1],a1[2], ca[0]*0.25,ca[1]*0.25,ca[2]*0.25);
+      T.push(b1[0],b1[1],b1[2], cb[0]*0.25,cb[1]*0.25,cb[2]*0.25);
+      T.push(b0[0],b0[1],b0[2], cb[0],cb[1],cb[2]);
+    }
+  }
+  return new Float32Array(T);
+}
+
+/* blossoms drifting in the dark inside */
+function buildInterior(count){
+  const pos=[],nrm=[],col=[],meta=[];
+  for(let i=0;i<count;i++){
+    const r = 1.05*Math.cbrt(Math.random());
+    const th = Math.random()*Math.PI*2, ph = Math.acos(2*Math.random()-1);
+    const x = r*Math.sin(ph)*Math.cos(th), y = r*Math.cos(ph)*0.9, z = r*Math.sin(ph)*Math.sin(th);
+    const c = Math.random();
+    let cc = c<0.22 ? [0.26,0.29,0.36] : (c<0.6 ? [0.22,0.02,0.035] : [0.40,0.045,0.06]);
+    const s = 0.009+0.016*Math.random();
+    pos.push(x,y,z); nrm.push(0,0,1); col.push(cc[0],cc[1],cc[2]);
+    meta.push(s, Math.random()*6.283, Math.random());
+  }
+  return {pos:new Float32Array(pos), nrm:new Float32Array(nrm), col:new Float32Array(col),
+          meta:new Float32Array(meta), count};
+}
+
+/* ==================================================================
+   the fall: one closed loop in the similarity group
+   ================================================================== */
+const S_REC = 1/24;
+const O_REC = [0.0, 0.02, -0.02];
+function simT(p, k){
+  const s = Math.pow(S_REC, k), d = (1-s)/(1-S_REC);
+  return [ p[0]*s + O_REC[0]*d, p[1]*s + O_REC[1]*d, p[2]*s + O_REC[2]*d ];
+}
+function simTinv(p, k){
+  const s = Math.pow(S_REC, k), d = (1-s)/(1-S_REC);
+  return [ (p[0]-O_REC[0]*d)/s, (p[1]-O_REC[1]*d)/s, (p[2]-O_REC[2]*d)/s ];
+}
+
+// keyframes, in the frame of the outermost heart
+const KEYS = [
+  [0.00, [0.00, 0.95, 6.00], [0.00, 0.05, 0.00]],
+  [0.10, [0.00, 1.12, 4.55], [0.00, 0.12, 0.02]],
+  [0.22, [0.00, 1.60, 3.15], [0.00, 0.35, 0.08]],
+  [0.33, [0.00, 2.15, 2.05], [0.00, 0.58, 0.18]],
+  [0.42, [0.00, 2.48, 1.30], [0.00, 0.66, 0.26]],
+  [0.50, [0.00, 2.25, 0.92], [0.00, 0.65, 0.30]],
+  [0.56, [0.00, 1.72, 0.72], [0.00, 0.64, 0.34]],
+  [0.62, [0.00, 1.10, 0.55], [0.00, 0.62, 0.36]],
+  [0.68, [0.00, 0.66, 0.42], [0.00, 0.50, 0.30]],
+  [0.75, [0.00, 0.34, 0.26], [0.00, 0.26, 0.13]],
+  [0.83, [0.00, 0.17, 0.16], [0.00, 0.12, 0.05]],
+  [0.91, [0.00, 0.08, 0.17], [0.00, 0.05, 0.01]]
+];
+const KP = KEYS.map(k => simTinv(k[1], k[0]));
+const KT = KEYS.map(k => simTinv(k[2], k[0]));
+const KU = KEYS.map(k => k[0]);
+function crPeriodic(P, u){
+  u = u - Math.floor(u);
+  const n = P.length;
+  let i = n-1;
+  for(let j=0;j<n;j++) if(KU[j] <= u) i = j;
+  const u0 = KU[i], u1 = (i+1<n ? KU[i+1] : KU[0]+1);
+  const t = (u1-u0) > 1e-9 ? (u-u0)/(u1-u0) : 0;
+  const a = P[(i-1+n)%n], b = P[i], c = P[(i+1)%n], d = P[(i+2)%n];
+  const t2=t*t, t3=t2*t;
+  const out=[0,0,0];
+  for(let k=0;k<3;k++){
+    out[k] = 0.5*((2*b[k]) + (-a[k]+c[k])*t + (2*a[k]-5*b[k]+4*c[k]-d[k])*t2 + (-a[k]+3*b[k]-3*c[k]+d[k])*t3);
+  }
+  return out;
+}
+function camPose(u){
+  const f = crPeriodic(KP, u), g = crPeriodic(KT, u);
+  return { pos: simT(f, u), tgt: simT(g, u) };
+}
+
+/* ==================================================================
+   webgl
+   ================================================================== */
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl2", {antialias:false, alpha:false, depth:true, stencil:false,
+  premultipliedAlpha:false, powerPreference:"high-performance", preserveDrawingBuffer:true});
+window.__info = {webgl2: !!gl};
+if(!gl) throw new Error("webgl2 unavailable");
+const hasFloat = !!gl.getExtension("EXT_color_buffer_float");
+gl.getExtension("OES_texture_float_linear");
+
+function compile(type, src){
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + "\n" + src);
+  return s;
+}
+function program(vs, fs){
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for(let i=0;i<n;i++){ const info = gl.getActiveUniform(p, i); u[info.name.replace(/\[0\]$/,"")] = gl.getUniformLocation(p, info.name); }
+  return {p, u};
+}
+
+const NOISE = `
+float h31(vec3 p){ p = fract(p*0.3183099 + 0.1); p *= 17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
+float n31(vec3 x){
+  vec3 i = floor(x), f = fract(x); f = f*f*(3.0-2.0*f);
+  return mix(mix(mix(h31(i+vec3(0,0,0)),h31(i+vec3(1,0,0)),f.x),
+                 mix(h31(i+vec3(0,1,0)),h31(i+vec3(1,1,0)),f.x),f.y),
+             mix(mix(h31(i+vec3(0,0,1)),h31(i+vec3(1,0,1)),f.x),
+                 mix(h31(i+vec3(0,1,1)),h31(i+vec3(1,1,1)),f.x),f.y),f.z);
+}
+float fogAmt(float d){ return 1.0 - exp(-max(0.0, 1.22/max(d,0.002) - 0.175)); }
+`;
+
+/* ---- the body under the blossoms ---- */
+const bodyProg = program(`#version 300 es
+precision highp float;
+in vec3 aPos; in vec3 aNrm;
+uniform mat4 uVP;
+out vec3 vPos; out vec3 vNrm;
+void main(){ vPos = aPos; vNrm = aNrm; gl_Position = uVP * vec4(aPos, 1.0); }`,
+`#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNrm;
+uniform vec3 uCam; uniform float uFade;
+out vec4 o;
+${NOISE}
+void main(){
+  vec3 N = normalize(vNrm);
+  vec3 V = normalize(uCam - vPos);
+  float side = dot(N, V);
+  vec3 n = side > 0.0 ? N : -N;
+  float c1 = n31(vPos*6.5);
+  float c2 = n31(vPos*15.0 + 3.0);
+  float c3 = n31(vPos*38.0 + 11.0);
+  vec3 base = mix(vec3(0.055,0.004,0.012), vec3(0.21,0.016,0.032), c1*0.65 + c2*0.35);
+  base = mix(base, vec3(0.20,0.040,0.26), smoothstep(0.02, 0.62, vPos.y + 0.10*c1)*0.95);
+  base *= 0.70 + 0.62*c3;
+  float lam = max(dot(n, normalize(vec3(0.30,0.62,0.72))), 0.0);
+  lam *= 0.55 + 0.45*smoothstep(-0.9, 0.5, vPos.y);
+  float rim = pow(1.0 - max(dot(n, V), 0.0), 2.4);
+  vec3 col = base*(0.28 + 0.90*lam) + base*rim*1.9;
+  if(side < 0.0) col = base*0.085 + vec3(0.020,0.002,0.004);
+  col *= 1.0 - fogAmt(length(uCam - vPos));
+  o = vec4(col*uFade, 1.0);
+}`);
+
+/* ---- blossoms ---- */
+const flowerProg = program(`#version 300 es
+precision highp float;
+layout(location=0) in vec2 aCorner;
+layout(location=1) in vec3 iPos;
+layout(location=2) in vec3 iNrm;
+layout(location=3) in vec3 iCol;
+layout(location=4) in vec3 iMeta;
+uniform mat4 uView; uniform mat4 uProj;
+uniform vec3 uCam;
+uniform float uDbg;
+out vec2 vUV; out vec3 vCol; out float vFace; out float vDist; out float vSeed;
+void main(){
+  vec3 toCam = uCam - iPos;
+  float face = dot(normalize(iNrm), normalize(toCam + 1e-6));
+  vec4 pv = uView * vec4(iPos, 1.0);
+  float a = iMeta.y;
+  float ca = cos(a), sa = sin(a);
+  vec2 q = vec2(aCorner.x*ca - aCorner.y*sa, aCorner.x*sa + aCorner.y*ca);
+  pv.xy += q * mix(iMeta.x, 0.0, uDbg);
+  vUV = q; vCol = iCol; vFace = face; vDist = -pv.z; vSeed = iMeta.z;
+  gl_Position = uProj * pv;
+  if(face < -0.42) gl_Position = vec4(3.0, 3.0, 3.0, 1.0);
+}`,
+`#version 300 es
+precision highp float;
+in vec2 vUV; in vec3 vCol; in float vFace; in float vDist; in float vSeed;
+uniform float uFade;
+out vec4 o;
+${NOISE}
+void main(){
+  vec2 q = vUV;
+  float r = length(q);
+  if(r > 1.05) discard;
+  float ang = atan(q.y, q.x);
+  float petals = mix(5.0, 7.0, vSeed);
+  float pa = cos(petals*ang + vSeed*3.0);
+  float petal = pow(max(pa, 0.0), 2.8);
+  float rad = mix(0.36, 1.0, petal);
+  float m = 1.0 - smoothstep(rad*0.38, rad, r);
+  float m2 = (1.0 - smoothstep(0.14, 0.46, r)) * (0.30 + 0.70*pow(max(cos(petals*(ang + 0.6) + vSeed*5.0), 0.0), 3.0));
+  float core = exp(-r*r*15.0);
+  float alpha = clamp(m*0.96 + m2*0.42 + core*0.45, 0.0, 1.0);
+  vec3 col = vCol*(0.72 + 0.58*petal);
+  col = mix(col, vCol*1.12, core*0.45);
+  col *= 0.88 + 0.35*(1.0 - r);
+  float fk = smoothstep(-0.40, 0.30, vFace);
+  col *= mix(0.10, 1.0, fk);
+  alpha *= mix(0.40, 1.0, fk);
+  col *= 1.0 - fogAmt(vDist);
+  alpha *= uFade;
+  o = vec4(col*alpha, alpha);
+}`);
+
+/* ---- glowing threads: stamens, veins, petals ---- */
+const lineProg = program(`#version 300 es
+precision highp float;
+in vec3 aPos; in vec3 aCol;
+uniform mat4 uVP; out vec3 vCol;
+void main(){ vCol = aCol; gl_Position = uVP * vec4(aPos, 1.0); }`,
+`#version 300 es
+precision highp float;
+in vec3 vCol; uniform float uFade; out vec4 o;
+void main(){ o = vec4(vCol*uFade*0.72, uFade*0.72); }`);
+
+const pointProg = program(`#version 300 es
+precision highp float;
+in vec3 aPos; in vec3 aCol; in float aSize;
+uniform mat4 uVP; uniform float uPix;
+out vec3 vCol;
+void main(){ vCol = aCol; gl_Position = uVP * vec4(aPos, 1.0); gl_PointSize = aSize * uPix / max(0.001, gl_Position.w); }`,
+`#version 300 es
+precision highp float;
+in vec3 vCol; uniform float uFade; out vec4 o;
+void main(){
+  vec2 q = gl_PointCoord*2.0 - 1.0;
+  float d = dot(q,q);
+  if(d > 1.0) discard;
+  o = vec4(vCol*uFade*(1.0-d*0.85), 1.0);
+}`);
+
+const triProg = program(`#version 300 es
+precision highp float;
+in vec3 aPos; in vec3 aCol;
+uniform mat4 uVP; out vec3 vCol;
+void main(){ vCol = aCol; gl_Position = uVP * vec4(aPos, 1.0); }`,
+`#version 300 es
+precision highp float;
+in vec3 vCol; uniform float uFade; out vec4 o;
+void main(){ o = vec4(vCol*uFade*0.72, uFade*0.72); }`);
+
+/* ---- post ---- */
+const FSQ_VS = `#version 300 es
+precision highp float;
+out vec2 vUV;
+void main(){
+  vec2 p = vec2(float((gl_VertexID<<1)&2), float(gl_VertexID&2));
+  vUV = p;
+  gl_Position = vec4(p*2.0 - 1.0, 0.0, 1.0);
+}`;
+const brightProg = program(FSQ_VS, `#version 300 es
+precision highp float;
+in vec2 vUV; uniform sampler2D uTex; out vec4 o;
+void main(){
+  vec3 c = texture(uTex, vUV).rgb;
+  float l = dot(c, vec3(0.30, 0.55, 0.15));
+  o = vec4(c * smoothstep(0.45, 1.35, l), 1.0);
+}`);
+const blurProg = program(FSQ_VS, `#version 300 es
+precision highp float;
+in vec2 vUV; uniform sampler2D uTex; uniform vec2 uDir; out vec4 o;
+void main(){
+  vec3 s = texture(uTex, vUV).rgb * 0.227027;
+  s += (texture(uTex, vUV + uDir*1.3846).rgb + texture(uTex, vUV - uDir*1.3846).rgb) * 0.316216;
+  s += (texture(uTex, vUV + uDir*3.2308).rgb + texture(uTex, vUV - uDir*3.2308).rgb) * 0.070270;
+  o = vec4(s, 1.0);
+}`);
+const compProg = program(FSQ_VS, `#version 300 es
+precision highp float;
+in vec2 vUV;
+uniform sampler2D uScene, uBloom1, uBloom2;
+uniform vec2 uRes; uniform float uTime, uSeed;
+out vec4 o;
+float h21(vec2 p){ p = fract(p*vec2(123.34, 456.21)); p += dot(p, p+45.32); return fract(p.x*p.y); }
+void main(){
+  vec2 uv = vUV;
+  vec3 c = texture(uScene, uv).rgb;
+  c += texture(uBloom1, uv).rgb * 0.95;
+  c += texture(uBloom2, uv).rgb * 1.20;
+  c = 1.0 - exp(-c*1.30);
+  float asp = uRes.x/uRes.y;
+  vec2 g = vec2(uv.x*asp, uv.y)*130.0;
+  vec2 id = floor(g), f = fract(g) - 0.5;
+  float h = h21(id);
+  if(h > 0.9885){
+    float tw = 0.55 + 0.45*sin(uTime*1.9 + h*57.0);
+    float d = length(f);
+    vec3 tint = mix(vec3(0.75,0.80,1.0), vec3(1.0,0.72,0.60), fract(h*7.3));
+    c += tint * smoothstep(0.16, 0.0, d) * tw * 0.30;
+  }
+  float vig = smoothstep(1.35, 0.30, length((uv - 0.5)*vec2(1.02, 0.92))*1.45);
+  c *= mix(0.42, 1.0, vig);
+  c += (h21(uv*uRes + uSeed) - 0.5)*0.020;
+  o = vec4(max(c, 0.0), 1.0);
+}`);
+
+/* ==================================================================
+   buffers
+   ================================================================== */
+function mat4mul(a,b){
+  const o = new Float32Array(16);
+  for(let c=0;c<4;c++) for(let r=0;r<4;r++){
+    let s=0; for(let k=0;k<4;k++) s += a[k*4+r]*b[c*4+k];
+    o[c*4+r]=s;
+  }
+  return o;
+}
+function vbo(data, usage){
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, data, usage || gl.STATIC_DRAW);
+  return b;
+}
+function attr(loc, size, stride, offset){
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
+}
+function instAttr(loc, size, stride, offset){
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
+  gl.vertexAttribDivisor(loc, 1);
+}
+
+const mesh = buildMesh();
+const meshVAO = gl.createVertexArray();
+gl.bindVertexArray(meshVAO);
+vbo(mesh.pos); attr(0,3,0,0);
+vbo(mesh.nrm); attr(1,3,0,0);
+const meshIBO = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, meshIBO);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.idx, gl.STATIC_DRAW);
+
+const QUAD = new Float32Array([-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1]);
+const quadBuf = vbo(QUAD);
+
+function makeFlowerVAO(set){
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+  const buf = new Float32Array(set.count*12);
+  for(let i=0;i<set.count;i++){
+    buf[i*12+0]=set.pos[i*3]; buf[i*12+1]=set.pos[i*3+1]; buf[i*12+2]=set.pos[i*3+2];
+    buf[i*12+3]=set.nrm[i*3]; buf[i*12+4]=set.nrm[i*3+1]; buf[i*12+5]=set.nrm[i*3+2];
+    buf[i*12+6]=set.col[i*3]; buf[i*12+7]=set.col[i*3+1]; buf[i*12+8]=set.col[i*3+2];
+    buf[i*12+9]=set.meta[i*3]; buf[i*12+10]=set.meta[i*3+1]; buf[i*12+11]=set.meta[i*3+2];
+  }
+  const b = vbo(buf);
+  instAttr(1,3,48,0); instAttr(2,3,48,12); instAttr(3,3,48,24); instAttr(4,3,48,36);
+  return vao;
+}
+
+const flowers = buildFlowers(16500);
+const interior = buildInterior(340);
+const flowerVAO = makeFlowerVAO(flowers);
+const interiorVAO = makeFlowerVAO(interior);
+
+const crown = buildCrown();
+const crownLineVAO = gl.createVertexArray();
+gl.bindVertexArray(crownLineVAO);
+vbo(crown.line); attr(0,3,24,0); attr(1,3,24,12);
+const crownPointVAO = gl.createVertexArray();
+gl.bindVertexArray(crownPointVAO);
+vbo(crown.point); attr(0,3,28,0); attr(1,3,28,12); attr(2,1,28,24);
+
+const lilyArr = buildLily();
+const lilyBuf = vbo(lilyArr);
+const lilyVAO = gl.createVertexArray();
+gl.bindVertexArray(lilyVAO);
+gl.bindBuffer(gl.ARRAY_BUFFER, lilyBuf);
+attr(0,3,24,0); attr(1,3,24,12);
+
+const veinArr = buildVeins();
+const veinBuf = vbo(veinArr);
+const veinVAO = gl.createVertexArray();
+gl.bindVertexArray(veinVAO);
+gl.bindBuffer(gl.ARRAY_BUFFER, veinBuf);
+attr(0,3,24,0); attr(1,3,24,12);
+
+const emptyVAO = gl.createVertexArray();
+gl.bindVertexArray(null);
+window.__info.meshTris = mesh.idx.length/3;
+window.__info.flowers = flowers.count;
+window.__info.lilyVerts = lilyArr.length/6;
+window.__info.veinVerts = veinArr.length/6;
+window.__flowers = flowers;
+window.__dbgUniforms = function(){
+  gl.useProgram(flowerProg.p);
+  return {
+    proj: Array.from(gl.getUniform(flowerProg.p, flowerProg.u.uProj) || []),
+    view: Array.from(gl.getUniform(flowerProg.p, flowerProg.u.uView) || []),
+    loc: [!!flowerProg.u.uProj, !!flowerProg.u.uView, Object.keys(flowerProg.u)]
+  };
+};
+
+/* ==================================================================
+   framebuffers
+   ================================================================== */
+function makeTarget(w,h,withDepth){
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  const internal = hasFloat ? gl.RGBA16F : gl.RGBA8;
+  const type = hasFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+  gl.texImage2D(gl.TEXTURE_2D, 0, internal, Math.max(1,w), Math.max(1,h), 0, gl.RGBA, type, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  let depth = null;
+  if(withDepth){
+    depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, Math.max(1,w), Math.max(1,h));
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+  }
+  const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  window.__info.fbStatus = st + "/" + gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return {fb, tex, depth, w, h};
+}
+
+let W=1, H=1, scale=1, scene=null, b1a=null, b1b=null, b2a=null, b2b=null;
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssW = Math.max(1, canvas.clientWidth || window.innerWidth);
+  const cssH = Math.max(1, canvas.clientHeight || window.innerHeight);
+  const budget = 1500000;
+  let px = cssW*cssH*dpr*dpr*scale*scale;
+  const k = px > budget ? Math.sqrt(budget/px) : 1;
+  W = Math.max(2, Math.round(cssW*dpr*scale*k));
+  H = Math.max(2, Math.round(cssH*dpr*scale*k));
+  canvas.width = W; canvas.height = H;
+  const bw = Math.max(2, W>>2), bh = Math.max(2, H>>2);
+  const bw2 = Math.max(2, W>>3), bh2 = Math.max(2, H>>3);
+  scene = makeTarget(W,H,true);
+  b1a = makeTarget(bw,bh,false); b1b = makeTarget(bw,bh,false);
+  b2a = makeTarget(bw2,bh2,false); b2b = makeTarget(bw2,bh2,false);
+  window.__info.size = [W,H];
+}
+
+/* ==================================================================
+   draw
+   ================================================================== */
+const LOOP = 11.0;
+function fovY(aspect){
+  if(aspect >= 1.0) return 2*Math.atan(Math.tan(29*Math.PI/180)/aspect);
+  return 43*Math.PI/180;
+}
+let proj = new Float32Array(16);
+function drawLevel(k, pose){
+  const s = Math.pow(S_REC, k), d = (1-s)/(1-S_REC);
+  const tr = [O_REC[0]*d, O_REC[1]*d, O_REC[2]*d];
+  const camL = [(pose.pos[0]-tr[0])/s, (pose.pos[1]-tr[1])/s, (pose.pos[2]-tr[2])/s];
+  const tgtL = [(pose.tgt[0]-tr[0])/s, (pose.tgt[1]-tr[1])/s, (pose.tgt[2]-tr[2])/s];
+  const dist = Math.hypot(camL[0], camL[1], camL[2]);
+  const fade = smoothstep(0.34, 1.15, dist);
+  if(fade < 0.004) return;
+  const view = lookAt(camL, tgtL, [0,1,0]);
+  const vp = mat4mul(proj, view);
+
+  const SK = window.__skip || {};
+  if(!SK.body){
+  gl.useProgram(bodyProg.p);
+  gl.uniformMatrix4fv(bodyProg.u.uVP, false, vp);
+  gl.uniform3fv(bodyProg.u.uCam, camL);
+  gl.uniform1f(bodyProg.u.uFade, fade);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.GREATER); gl.depthMask(true);
+  gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
+  gl.bindVertexArray(meshVAO);
+  gl.drawElements(gl.TRIANGLES, mesh.idx.length, gl.UNSIGNED_INT, 0);
+  }
+
+  if(!SK.flowers){
+  gl.useProgram(flowerProg.p);
+  gl.uniformMatrix4fv(flowerProg.u.uView, false, view);
+  gl.uniformMatrix4fv(flowerProg.u.uProj, false, proj);
+  gl.uniform3fv(flowerProg.u.uCam, camL);
+  gl.uniform1f(flowerProg.u.uFade, fade);
+  gl.uniform1f(flowerProg.u.uDbg, window.__dbgSize || 0);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2.0, -16.0);
+  if(!SK.surf){ gl.bindVertexArray(flowerVAO); gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, flowers.count); }
+  if(!SK.interior){ gl.bindVertexArray(interiorVAO); gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, interior.count); }
+  gl.disable(gl.POLYGON_OFFSET_FILL);
+  }
+
+  gl.blendFunc(gl.ONE, gl.ONE);
+  if(!SK.veins){
+  gl.useProgram(lineProg.p);
+  gl.uniformMatrix4fv(lineProg.u.uVP, false, vp);
+  gl.uniform1f(lineProg.u.uFade, fade*0.62);
+  gl.bindVertexArray(veinVAO);
+  gl.drawArrays(gl.TRIANGLES, 0, veinArr.length/6);
+  }
+  if(!SK.crown){
+  gl.uniform1f(lineProg.u.uFade, fade);
+  gl.bindVertexArray(crownLineVAO);
+  gl.drawArrays(gl.LINES, 0, crown.line.length/6);
+  }
+
+  gl.useProgram(pointProg.p);
+  gl.uniformMatrix4fv(pointProg.u.uVP, false, vp);
+  gl.uniform1f(pointProg.u.uFade, fade);
+  gl.uniform1f(pointProg.u.uPix, H*0.5/Math.tan(fovY(W/H)/2)*0.0016);
+  if(!SK.points){ gl.bindVertexArray(crownPointVAO); gl.drawArrays(gl.POINTS, 0, crown.nPoint); }
+
+  if(!SK.lily){
+  gl.useProgram(triProg.p);
+  gl.uniformMatrix4fv(triProg.u.uVP, false, vp);
+  const mdir = V3.norm(V3.sub(camL, MOUTH));
+  const lookIn = smoothstep(-0.05, 0.45, V3.dot(mdir, AX));
+  gl.uniform1f(triProg.u.uFade, fade*lookIn);
+  gl.bindVertexArray(lilyVAO);
+  gl.disable(gl.DEPTH_TEST);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.drawArrays(gl.TRIANGLES, 0, lilyArr.length/6);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.enable(gl.DEPTH_TEST);
+  }
+}
+
+function render(tSec){
+  const u = ((tSec / LOOP) % 1 + 1) % 1;
+  const pose = camPose(u);
+  const aspect = W/H;
+  const shift = aspect >= 1.0 ? 0.16 : 0.235;
+  proj = perspective(fovY(aspect), aspect, 0.02, 90.0, shift);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, scene.fb);
+  gl.viewport(0,0,W,H);
+  gl.clearColor(0,0,0,1);
+  gl.clearDepth(0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  for(let k=0;k<3;k++) drawLevel(k, pose);
+
+  gl.disable(gl.DEPTH_TEST); gl.depthMask(false); gl.disable(gl.BLEND);
+  gl.bindVertexArray(emptyVAO);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, b1a.fb);
+  gl.viewport(0,0,b1a.w,b1a.h);
+  gl.useProgram(brightProg.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, scene.tex);
+  gl.uniform1i(brightProg.u.uTex, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  const blur = (src, dst, dx, dy) => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fb);
+    gl.viewport(0,0,dst.w,dst.h);
+    gl.useProgram(blurProg.p);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, src.tex);
+    gl.uniform1i(blurProg.u.uTex, 0);
+    gl.uniform2f(blurProg.u.uDir, dx/src.w, dy/src.h);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+  blur(b1a, b1b, 1, 0); blur(b1b, b1a, 0, 1);
+  blur(b1a, b1b, 1, 0); blur(b1b, b1a, 0, 1);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, b2a.fb);
+  gl.viewport(0,0,b2a.w,b2a.h);
+  gl.useProgram(brightProg.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, b1a.tex);
+  gl.uniform1i(brightProg.u.uTex, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  blur(b2a, b2b, 1, 0); blur(b2b, b2a, 0, 1);
+  blur(b2a, b2b, 2, 0); blur(b2b, b2a, 0, 2);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0,0,W,H);
+  gl.useProgram(compProg.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, scene.tex);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, b1a.tex);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, b2a.tex);
+  gl.uniform1i(compProg.u.uScene, 0);
+  gl.uniform1i(compProg.u.uBloom1, 1);
+  gl.uniform1i(compProg.u.uBloom2, 2);
+  gl.uniform2f(compProg.u.uRes, W, H);
+  gl.uniform1f(compProg.u.uTime, tSec);
+  gl.uniform1f(compProg.u.uSeed, (tSec*60.0) % 977.0);
+  if(window.__sceneOnly){ gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, null); gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, null); }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindVertexArray(null);
+}
+
+/* ==================================================================
+   the code at the bottom
+   ================================================================== */
+const CODE = [
+  "# ---- a heart is a few rooms and a few roads",
+  "def heart(p):",
+  "    return smooth_union(left_room(p), right_room(p),",
+  "                        aorta(p), lungs(p), veins(p))",
+  "",
+  "# ---- and every inch of it is a spider lily",
+  "for p in on_the_skin_of(heart, 5736):",
+  "    n = normal(heart, p)",
+  "    lily(p, facing=n, color=RED * max(0, n @ light))",
+  "",
+  "for road in roads(from=aorta, to=tip):",
+  "    vein(road)|# they split 188 times",
+  "",
+  "# ---- lub, dub. sixty times a minute",
+  "def beat(t):",
+  "    return pulse(t - 0.12) + 0.5 * pulse(t - 0.36)",
+  "",
+  "# ---- what is inside",
+  "def inside(depth):",
+  "    only = lily(color=BLUE)|# one flower, in the dark",
+  "    only.root = lambda: heart(depth + 1)",
+  "    return only|# smaller, by 1 / 24",
+  "",
+  "# i looked inside my heart to see why it beats.",
+  "# it only beats because you are in it.",
+  "",
+  "while True:",
+  "    camera.fall(into=aorta)",
+  "    heart = inside(heart).root()",
+  "    heart.beat(t)",
+  ""
+];
+const KW = new Set(["def","return","for","in","while","True","False","None","lambda","if","else","import","and","or","not","class","with","as","break"]);
+function highlight(code){
+  let out = "", last = 0;
+  const re = /[A-Za-z_][A-Za-z_0-9]*/g;
+  let m;
+  while((m = re.exec(code))){
+    out += esc(code.slice(last, m.index));
+    const t = m[0];
+    const before = code[m.index-1];
+    const after = code.slice(m.index + t.length);
+    if(KW.has(t)) out += '<span class="k">'+t+'</span>';
+    else if(before === ".") out += '<span class="p">'+t+'</span>';
+    else if(after[0] === "(") out += '<span class="f">'+t+'</span>';
+    else out += '<span class="d">'+t+'</span>';
+    last = m.index + t.length;
+  }
+  out += esc(code.slice(last));
+  return out;
+}
+function esc(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+const COMMIT_COL = 33;
+const inner = document.getElementById("inner");
+function buildCode(){
+  let html = "";
+  const blocks = 2;
+  for(let b=0;b<blocks;b++){
+    for(let i=0;i<CODE.length;i++){
+      let line = CODE[i], comment = null;
+      const bar = line.indexOf("|");
+      if(bar >= 0){ comment = line.slice(bar+1); line = line.slice(0,bar); }
+      let body;
+      if(line.trimStart().startsWith("#")){
+        body = '<span class="c">'+esc(line)+'</span>';
+      } else {
+        body = highlight(line);
+        if(comment){
+          const pad = Math.max(2, COMMIT_COL - line.length);
+          body += " ".repeat(pad) + '<span class="c">'+esc(comment)+'</span>';
+        }
+      }
+      const num = line.trim() === "" && !comment ? "" : String(i+1);
+      html += '<span class="l"><span class="n">'+num+'</span>'+body+'</span>';
+    }
+  }
+  inner.innerHTML = html;
+}
+buildCode();
+
+let lineH = 24, codeH = 0;
+function layout(){
+  const w = window.innerWidth, h = window.innerHeight;
+  const fs = Math.max(9, Math.min(19, w*0.0184));
+  lineH = Math.round(fs*2.05);
+  inner.style.fontSize = fs.toFixed(2)+"px";
+  inner.style.lineHeight = lineH+"px";
+  const box = document.getElementById("code");
+  codeH = box.clientHeight;
+  inner.style.paddingTop = Math.round(codeH*0.16)+"px";
+}
+function updateCode(tSec){
+  const u = ((tSec / LOOP) % 1 + 1) % 1;
+  const off = u*CODE.length*lineH;
+  inner.style.transform = "translate3d(0," + (-off).toFixed(2) + "px,0)";
+}
+
+/* ==================================================================
+   go
+   ================================================================== */
+resize();
+layout();
+window.addEventListener("resize", () => { resize(); layout(); });
+
+let tSec = 0, last = performance.now(), frozen = null;
+let acc = 0, accN = 0;
+function frame(now){
+  const dt = Math.min(0.06, (now-last)/1000); last = now;
+  if(frozen === null){
+    tSec += dt;
+    acc += dt; accN++;
+    if(accN >= 40){
+      const avg = acc/accN;
+      if(avg > 0.026 && scale > 0.55){ scale = Math.max(0.55, scale*0.86); resize(); }
+      else if(avg < 0.014 && scale < 1.0){ scale = Math.min(1.0, scale*1.08); resize(); }
+      acc = 0; accN = 0;
+    }
+  }
+  render(tSec);
+  updateCode(tSec);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+window.__setTime = function(t){
+  frozen = t; tSec = t; render(t); updateCode(t);
+};
+window.__resume = function(){ frozen = null; last = performance.now(); };
+canvas.addEventListener("pointerdown", function(){
+  tSec = 0; frozen = null; last = performance.now();
+  render(0); updateCode(0);
+}, {passive:true});
+</script>
+</body>
+</html>
