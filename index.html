@@ -102,24 +102,41 @@ function smax(a,b,k){ const h = clamp(0.5 - 0.5*(b-a)/k, 0, 1); return b + (a-b)
 // heart: a few rooms and a few roads.  the aorta leans toward the viewer,
 // so the fall goes down it at an angle instead of straight down.
 const AX = [0.0, 0.866, 0.5];          // the aorta axis, unit length
-const MOUTH = [0.0, 0.640, 0.370];     // where the aorta opens
+const MOUTH = [0.0, 0.560, 0.330];     // where the aorta opens, in the notch
+// a plush heart: two lobes, the sides running from their tangents to a point
+const LOBE_X = 0.340, LOBE_Y = 0.345, LOBE_R = 0.420, APEX_Y = -0.930;
+const HEART_THICK = 0.400;
+const TAN = (function(){
+  const dx = -LOBE_X, dy = APEX_Y - LOBE_Y, d = Math.hypot(dx,dy);
+  const ca = LOBE_R/d, sa = Math.sqrt(Math.max(0,1-ca*ca));
+  const ux = dx/d, uy = dy/d;
+  let px = -uy, py = ux; if(px < 0){ px = -px; py = -py; }
+  return [LOBE_X + LOBE_R*(ux*ca + px*sa), LOBE_Y + LOBE_R*(uy*ca + py*sa)];
+})();
+function sdTriangle2(x,y){
+  const v = [[0.0,APEX_Y],[TAN[0],TAN[1]],[-TAN[0],TAN[1]]];
+  let d = -1e9;
+  for(let i=0;i<3;i++){
+    const a=v[i], b=v[(i+1)%3];
+    const ex=b[0]-a[0], ey=b[1]-a[1];
+    const l=Math.hypot(ex,ey)||1;
+    d = Math.max(d, (x-a[0])*(ey/l) + (y-a[1])*(-ex/l));
+  }
+  return d;
+}
 function heartSDF(x,y,z){
-  // the ventricle
-  let d = sdEllipsoid(x, y-0.04, z, 0.615, 0.60, 0.50);
-  d = smin(d, sdEllipsoid(x-0.01, y+0.32, z, 0.505, 0.46, 0.44), 0.26);
-  d = smin(d, sdEllipsoid(x+0.03, y+0.70, z, 0.300, 0.34, 0.29), 0.24);
-  d = smin(d, sdEllipsoid(x+0.04, y+0.93, z-0.01, 0.155, 0.20, 0.16), 0.18);
-  // the two upper rooms
-  d = smin(d, sdEllipsoid(x+0.315, y-0.415, z-0.01, 0.315, 0.285, 0.315), 0.16);
-  d = smin(d, sdEllipsoid(x-0.295, y-0.395, z-0.01, 0.300, 0.270, 0.300), 0.16);
-  // the aorta, along its own leaning axis
+  // the two lobes, and the notch between them
+  let d = smin(Math.hypot(x-LOBE_X,y-LOBE_Y)-LOBE_R, Math.hypot(x+LOBE_X,y-LOBE_Y)-LOBE_R, 0.05);
+  d = smin(d, sdTriangle2(x,y), 0.09);
+  // plush thickness, thinner toward the point
+  const th = HEART_THICK*(0.30 + 0.70*smoothstep(APEX_Y, 0.30, y));
+  d = smax(d, Math.abs(z)-th, 0.11);
+  // the aorta: a shaft down the middle, open at the notch
   const w = y*AX[1] + z*AX[2];
   const v = -y*AX[2] + z*AX[1];
-  d = smin(d, sdEllipsoid(x, v, w-0.46, 0.175, 0.165, 0.190), 0.13);
-  // a shaft down the middle, so the fall has somewhere to go
-  const rad = 0.140 + 0.045*smoothstep(-0.2,0.6,w);
-  const shaft = Math.max(Math.hypot(x, v) - rad, Math.max(w-0.66, -0.34-w));
-  d = smax(d, -shaft, 0.04);
+  const rad = 0.130 + 0.050*smoothstep(-0.2,0.6,w);
+  const shaft = Math.max(Math.hypot(x, v) - rad, Math.max(w-0.80, -0.36-w));
+  d = smax(d, -shaft, 0.035);
   return d;
 }
 function heartGrad(x,y,z,e){
@@ -242,7 +259,7 @@ function buildFlowers(count){
     px = prevP[0]+(px-prevP[0])*m0; py = prevP[1]+(py-prevP[1])*m0; pz = prevP[2]+(pz-prevP[2])*m0;
     let n = heartGrad(px,py,pz,0.006);
     // a flower stands a little proud of the skin
-    const lift = 0.018 + Math.random()*0.042;
+    const lift = 0.032 + Math.random()*0.052;
     px += n[0]*lift; py += n[1]*lift; pz += n[2]*lift;
     // colour: the patch decides, then the room decides
     const patch = fbm(px*2.2+11, py*2.2, pz*2.2);
@@ -261,7 +278,7 @@ function buildFlowers(count){
     out.pos.push(px,py,pz);
     out.nrm.push(n[0],n[1],n[2]);
     out.col.push(c[0]*tint, c[1]*tint, c[2]*tint);
-    const size = 0.024 + 0.040*Math.pow(Math.random(),0.75);
+    const size = 0.008 + 0.052*Math.pow(Math.random(),1.9);
     out.meta.push(size, Math.random()*6.283, Math.random());
   }
   return {
@@ -319,9 +336,10 @@ function buildCrown(){
   return {line:new Float32Array(L), point:new Float32Array(P), nPoint:N};
 }
 
-/* the blue lily, sitting in the mouth of the aorta */
+/* the blue lily, sitting in the mouth of the aorta: translucent, veined */
 function buildLily(){
-  const T=[];
+  const F=[], V=[];      // F: pos3 + col4 (rgba), V: pos3 + col3 (additive)
+  const vtx=(arr,x,y,z,c,n)=>{ for(let i=0;i<3;i++) arr.push(arguments[1+i]); };
   const ring=(n, len, wid, tilt, phase, cRoot, cTip)=>{
     for(let i=0;i<n;i++){
       const th = phase + i*2*Math.PI/n + (Math.random()-0.5)*0.05;
@@ -335,31 +353,51 @@ function buildLily(){
         const r = len*0.34 + len*0.66*Math.pow(t,0.92);
         const w = r*Math.sin(tilt) + 0.05*Math.sin(t*Math.PI)*Math.cos(tilt) + 0.115;
         const rr = r*Math.cos(tilt);
-        const p = axPt(dx*rr, dz*rr, w);
+        const q = axPt(dx*rr, dz*rr, w);
         const wd = wid*Math.pow(Math.sin(Math.PI*Math.pow(t,0.85)),0.7)*(1.0-0.30*t);
-        pts.push([p[0],p[1],p[2], wd, t]);
+        pts.push({p:[q[0],q[1],q[2]], wd, t});
       }
+      const alphaAt = t => (0.14 + 0.46*t) * (0.50 + 0.50*Math.sin(Math.PI*Math.min(1.0, t*1.02)));
+      const pt=(A,side)=>{ const q=A.p, w=A.wd*side;
+        return [q[0]+sv[0]*w, q[1]+sv[1]*w, q[2]+sv[2]*w]; };
       for(let s=0;s<SEG;s++){
         const A=pts[s], B=pts[s+1];
-        const a0=[A[0]+sv[0]*A[3],A[1]+sv[1]*A[3],A[2]+sv[2]*A[3]];
-        const a1=[A[0]-sv[0]*A[3],A[1]-sv[1]*A[3],A[2]-sv[2]*A[3]];
-        const b0=[B[0]+sv[0]*B[3],B[1]+sv[1]*B[3],B[2]+sv[2]*B[3]];
-        const b1=[B[0]-sv[0]*B[3],B[1]-sv[1]*B[3],B[2]-sv[2]*B[3]];
-        const ca=[mix(cRoot[0],cTip[0],A[4]),mix(cRoot[1],cTip[1],A[4]),mix(cRoot[2],cTip[2],A[4])];
-        const cb=[mix(cRoot[0],cTip[0],B[4]),mix(cRoot[1],cTip[1],B[4]),mix(cRoot[2],cTip[2],B[4])];
-        T.push(a0[0],a0[1],a0[2], ca[0],ca[1],ca[2]);
-        T.push(a1[0],a1[1],a1[2], ca[0]*0.45,ca[1]*0.45,ca[2]*0.65);
-        T.push(b0[0],b0[1],b0[2], cb[0],cb[1],cb[2]);
-        T.push(a1[0],a1[1],a1[2], ca[0]*0.45,ca[1]*0.45,ca[2]*0.65);
-        T.push(b1[0],b1[1],b1[2], cb[0]*0.45,cb[1]*0.45,cb[2]*0.65);
-        T.push(b0[0],b0[1],b0[2], cb[0],cb[1],cb[2]);
+        const a0=pt(A,1), a1=pt(A,-1), b0=pt(B,1), b1=pt(B,-1);
+        const ca=[mix(cRoot[0],cTip[0],A.t),mix(cRoot[1],cTip[1],A.t),mix(cRoot[2],cTip[2],A.t)];
+        const cb=[mix(cRoot[0],cTip[0],B.t),mix(cRoot[1],cTip[1],B.t),mix(cRoot[2],cTip[2],B.t)];
+        const aa=alphaAt(A.t), ab=alphaAt(B.t);
+        const ea=[ca[0]*0.75,ca[1]*0.85,ca[2]*1.0,aa*0.30];
+        const eb=[cb[0]*0.75,cb[1]*0.85,cb[2]*1.0,ab*0.30];
+        F.push(a0[0],a0[1],a0[2], ca[0],ca[1],ca[2],aa);
+        F.push(b0[0],b0[1],b0[2], cb[0],cb[1],cb[2],ab);
+        F.push(a1[0],a1[1],a1[2], ea[0],ea[1],ea[2],ea[3]);
+        F.push(a1[0],a1[1],a1[2], ea[0],ea[1],ea[2],ea[3]);
+        F.push(b0[0],b0[1],b0[2], cb[0],cb[1],cb[2],ab);
+        F.push(b1[0],b1[1],b1[2], eb[0],eb[1],eb[2],eb[3]);
+      }
+      // fine veins running out along the blade
+      for(const fr of [-0.66,-0.30,0.02,0.34,0.66]){
+        for(let s=0;s<SEG;s++){
+          const A=pts[s], B=pts[s+1];
+          const an=[sv[0]*0.0032, sv[1]*0.0032, sv[2]*0.0032];
+          const c=[A.p[0]+sv[0]*A.wd*fr, A.p[1]+sv[1]*A.wd*fr, A.p[2]+sv[2]*A.wd*fr];
+          const e=[B.p[0]+sv[0]*B.wd*fr, B.p[1]+sv[1]*B.wd*fr, B.p[2]+sv[2]*B.wd*fr];
+          const k0=0.30+0.70*A.t, k1=0.30+0.70*B.t;
+          const col0=[0.26*k0,0.52*k0,1.05*k0], col1=[0.26*k1,0.52*k1,1.05*k1];
+          V.push(c[0]-an[0],c[1]-an[1],c[2]-an[2], col0[0],col0[1],col0[2]);
+          V.push(e[0]-an[0],e[1]-an[1],e[2]-an[2], col1[0],col1[1],col1[2]);
+          V.push(c[0]+an[0],c[1]+an[1],c[2]+an[2], col0[0],col0[1],col0[2]);
+          V.push(c[0]+an[0],c[1]+an[1],c[2]+an[2], col0[0],col0[1],col0[2]);
+          V.push(e[0]-an[0],e[1]-an[1],e[2]-an[2], col1[0],col1[1],col1[2]);
+          V.push(e[0]+an[0],e[1]+an[1],e[2]+an[2], col1[0],col1[1],col1[2]);
+        }
       }
     }
   };
-  ring(14, 0.44, 0.050, 0.18, 0.0,  [0.11,0.21,0.62], [0.02,0.05,0.34]);
-  ring(11, 0.32, 0.042, 0.52, 0.42, [0.17,0.30,0.70], [0.03,0.08,0.40]);
-  ring(7,  0.19, 0.032, 0.95, 0.9,  [0.24,0.40,0.78], [0.05,0.13,0.46]);
-  return new Float32Array(T);
+  ring(14, 0.40, 0.050, 0.18, 0.0,  [0.11,0.21,0.62], [0.02,0.05,0.34]);
+  ring(11, 0.30, 0.042, 0.52, 0.42, [0.17,0.30,0.70], [0.03,0.08,0.40]);
+  ring(7,  0.18, 0.032, 0.95, 0.9,  [0.24,0.40,0.78], [0.05,0.13,0.46]);
+  return {fill:new Float32Array(F), veins:new Float32Array(V)};
 }
 
 /* roads across the skin: the veins */
@@ -576,7 +614,7 @@ void main(){
   pv.xy += q * mix(iMeta.x, 0.0, uDbg);
   vUV = q; vCol = iCol; vFace = face; vDist = -pv.z; vSeed = iMeta.z;
   gl_Position = uProj * pv;
-  if(face < -0.42) gl_Position = vec4(3.0, 3.0, 3.0, 1.0);
+  if(face < -0.15) gl_Position = vec4(3.0, 3.0, 3.0, 1.0);
 }`,
 `#version 300 es
 precision highp float;
@@ -593,7 +631,7 @@ void main(){
   float pa = cos(petals*ang + vSeed*3.0);
   float petal = pow(max(pa, 0.0), 2.8);
   float rad = mix(0.36, 1.0, petal);
-  float m = 1.0 - smoothstep(rad*0.38, rad, r);
+  float m = 1.0 - smoothstep(rad*0.62, rad*1.02, r);
   float m2 = (1.0 - smoothstep(0.14, 0.46, r)) * (0.30 + 0.70*pow(max(cos(petals*(ang + 0.6) + vSeed*5.0), 0.0), 3.0));
   float core = exp(-r*r*15.0);
   float alpha = clamp(m*0.96 + m2*0.42 + core*0.45, 0.0, 1.0);
@@ -637,13 +675,13 @@ void main(){
 
 const triProg = program(`#version 300 es
 precision highp float;
-in vec3 aPos; in vec3 aCol;
-uniform mat4 uVP; out vec3 vCol;
+in vec3 aPos; in vec4 aCol;
+uniform mat4 uVP; out vec4 vCol;
 void main(){ vCol = aCol; gl_Position = uVP * vec4(aPos, 1.0); }`,
 `#version 300 es
 precision highp float;
-in vec3 vCol; uniform float uFade; out vec4 o;
-void main(){ o = vec4(vCol*uFade*0.72, uFade*0.72); }`);
+in vec4 vCol; uniform float uFade; out vec4 o;
+void main(){ o = vec4(vCol.rgb, vCol.a*uFade); }`);
 
 /* ---- post ---- */
 const FSQ_VS = `#version 300 es
@@ -756,7 +794,7 @@ function makeFlowerVAO(set){
   return vao;
 }
 
-const flowers = buildFlowers(16500);
+const flowers = buildFlowers(7600);
 const interior = buildInterior(340);
 const flowerVAO = makeFlowerVAO(flowers);
 const interiorVAO = makeFlowerVAO(interior);
@@ -769,13 +807,17 @@ const crownPointVAO = gl.createVertexArray();
 gl.bindVertexArray(crownPointVAO);
 vbo(crown.point); attr(0,3,28,0); attr(1,3,28,12); attr(2,1,28,24);
 
-const lilyArr = buildLily();
-const lilyBuf = vbo(lilyArr);
+const lily = buildLily();
+const lilyFillCount = lily.fill.length/7;
+const lilyVeinCount = lily.veins.length/6;
 const lilyVAO = gl.createVertexArray();
 gl.bindVertexArray(lilyVAO);
-gl.bindBuffer(gl.ARRAY_BUFFER, lilyBuf);
+vbo(lily.fill);
+attr(0,3,28,0); attr(1,4,28,12);
+const lilyVeinVAO = gl.createVertexArray();
+gl.bindVertexArray(lilyVeinVAO);
+vbo(lily.veins);
 attr(0,3,24,0); attr(1,3,24,12);
-
 const veinArr = buildVeins();
 const veinBuf = vbo(veinArr);
 const veinVAO = gl.createVertexArray();
@@ -787,7 +829,7 @@ const emptyVAO = gl.createVertexArray();
 gl.bindVertexArray(null);
 window.__info.meshTris = mesh.idx.length/3;
 window.__info.flowers = flowers.count;
-window.__info.lilyVerts = lilyArr.length/6;
+window.__info.lilyVerts = lilyFillCount;
 window.__info.veinVerts = veinArr.length/6;
 window.__flowers = flowers;
 window.__dbgUniforms = function(){
@@ -802,11 +844,18 @@ window.__dbgUniforms = function(){
 /* ==================================================================
    framebuffers
    ================================================================== */
+let hasFloatFBO = hasFloat;
+function disposeTarget(t){
+  if(!t) return;
+  gl.deleteTexture(t.tex);
+  if(t.depth) gl.deleteRenderbuffer(t.depth);
+  gl.deleteFramebuffer(t.fb);
+}
 function makeTarget(w,h,withDepth){
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
-  const internal = hasFloat ? gl.RGBA16F : gl.RGBA8;
-  const type = hasFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+  const internal = hasFloatFBO ? gl.RGBA16F : gl.RGBA8;
+  const type = hasFloatFBO ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
   gl.texImage2D(gl.TEXTURE_2D, 0, internal, Math.max(1,w), Math.max(1,h), 0, gl.RGBA, type, null);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -823,22 +872,42 @@ function makeTarget(w,h,withDepth){
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
   }
   const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-  window.__info.fbStatus = st + "/" + gl.FRAMEBUFFER_COMPLETE;
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  if(st !== gl.FRAMEBUFFER_COMPLETE && hasFloatFBO){
+    // half-float is not renderable here: drop to 8 bit and rebuild
+    hasFloatFBO = false;
+    gl.deleteFramebuffer(fb); gl.deleteTexture(tex);
+    if(depth) gl.deleteRenderbuffer(depth);
+    return makeTarget(w,h,withDepth);
+  }
+  window.__info.fbStatus = st + "/" + gl.FRAMEBUFFER_COMPLETE;
+  window.__info.floatFBO = hasFloatFBO;
   return {fb, tex, depth, w, h};
 }
 
 let W=1, H=1, scale=1, scene=null, b1a=null, b1b=null, b2a=null, b2b=null;
+function viewSize(){
+  const vv = window.visualViewport;
+  const w = vv && vv.width ? vv.width : window.innerWidth;
+  const h = vv && vv.height ? vv.height : window.innerHeight;
+  return [Math.max(1, Math.round(w)), Math.max(1, Math.round(h))];
+}
 function resize(){
+  const vs = viewSize();
+  const cssW = vs[0], cssH = vs[1];
+  // the canvas box is set in pixels so the buffer and the box can never disagree
+  canvas.style.width = cssW + "px";
+  canvas.style.height = cssH + "px";
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const cssW = Math.max(1, canvas.clientWidth || window.innerWidth);
-  const cssH = Math.max(1, canvas.clientHeight || window.innerHeight);
-  const budget = 1500000;
+  const budget = 1300000;
   let px = cssW*cssH*dpr*dpr*scale*scale;
   const k = px > budget ? Math.sqrt(budget/px) : 1;
-  W = Math.max(2, Math.round(cssW*dpr*scale*k));
-  H = Math.max(2, Math.round(cssH*dpr*scale*k));
+  const nw = Math.max(2, Math.round(cssW*dpr*scale*k));
+  const nh = Math.max(2, Math.round(cssH*dpr*scale*k));
+  if(nw === W && nh === H && scene) return;
+  W = nw; H = nh;
   canvas.width = W; canvas.height = H;
+  disposeTarget(scene); disposeTarget(b1a); disposeTarget(b1b); disposeTarget(b2a); disposeTarget(b2b);
   const bw = Math.max(2, W>>2), bh = Math.max(2, H>>2);
   const bw2 = Math.max(2, W>>3), bh2 = Math.max(2, H>>3);
   scene = makeTarget(W,H,true);
@@ -888,8 +957,10 @@ function drawLevel(k, pose){
   gl.uniform1f(flowerProg.u.uDbg, window.__dbgSize || 0);
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   gl.depthMask(false);
-  gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2.0, -16.0);
-  if(!SK.surf){ gl.bindVertexArray(flowerVAO); gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, flowers.count); }
+  gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(2.0, 16.0);
+  // the blossoms sit on the skin and are culled by facing, not by depth: the
+  // body is drawn first and would otherwise hide every flower on the near side
+  if(!SK.surf){ gl.disable(gl.DEPTH_TEST); gl.bindVertexArray(flowerVAO); gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, flowers.count); gl.enable(gl.DEPTH_TEST); }
   if(!SK.interior){ gl.bindVertexArray(interiorVAO); gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, interior.count); }
   gl.disable(gl.POLYGON_OFFSET_FILL);
   }
@@ -920,11 +991,16 @@ function drawLevel(k, pose){
   const mdir = V3.norm(V3.sub(camL, MOUTH));
   const lookIn = smoothstep(-0.05, 0.45, V3.dot(mdir, AX));
   gl.uniform1f(triProg.u.uFade, fade*lookIn);
-  gl.bindVertexArray(lilyVAO);
   gl.disable(gl.DEPTH_TEST);
-  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-  gl.drawArrays(gl.TRIANGLES, 0, lilyArr.length/6);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.bindVertexArray(lilyVAO);
+  gl.drawArrays(gl.TRIANGLES, 0, lilyFillCount);
   gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(lineProg.p);
+  gl.uniformMatrix4fv(lineProg.u.uVP, false, vp);
+  gl.uniform1f(lineProg.u.uFade, fade*lookIn);
+  gl.bindVertexArray(lilyVeinVAO);
+  gl.drawArrays(gl.TRIANGLES, 0, lilyVeinCount);
   gl.enable(gl.DEPTH_TEST);
   }
 }
@@ -1083,6 +1159,7 @@ function layout(){
   inner.style.fontSize = fs.toFixed(2)+"px";
   inner.style.lineHeight = lineH+"px";
   const box = document.getElementById("code");
+  box.style.height = Math.round(h*0.40) + "px";
   codeH = box.clientHeight;
   inner.style.paddingTop = Math.round(codeH*0.16)+"px";
 }
@@ -1098,8 +1175,12 @@ function updateCode(tSec){
 resize();
 layout();
 window.addEventListener("resize", () => { resize(); layout(); });
+if(window.visualViewport){
+  window.visualViewport.addEventListener("resize", () => { resize(); layout(); });
+  window.visualViewport.addEventListener("scroll", () => { resize(); layout(); });
+}
 
-let tSec = 0, last = performance.now(), frozen = null;
+let tSec = 1.15, last = performance.now(), frozen = null;   // start on the heart, not inside it
 let acc = 0, accN = 0;
 function frame(now){
   const dt = Math.min(0.06, (now-last)/1000); last = now;
@@ -1108,8 +1189,8 @@ function frame(now){
     acc += dt; accN++;
     if(accN >= 40){
       const avg = acc/accN;
-      if(avg > 0.026 && scale > 0.55){ scale = Math.max(0.55, scale*0.86); resize(); }
-      else if(avg < 0.014 && scale < 1.0){ scale = Math.min(1.0, scale*1.08); resize(); }
+      if(avg > 0.032 && scale > 0.70){ scale = Math.max(0.70, scale*0.88); resize(); }
+      else if(avg < 0.0125 && scale < 1.0){ scale = Math.min(1.0, scale*1.05); resize(); }
       acc = 0; accN = 0;
     }
   }
@@ -1124,8 +1205,8 @@ window.__setTime = function(t){
 };
 window.__resume = function(){ frozen = null; last = performance.now(); };
 canvas.addEventListener("pointerdown", function(){
-  tSec = 0; frozen = null; last = performance.now();
-  render(0); updateCode(0);
+  tSec = 1.15; frozen = null; last = performance.now();
+  render(tSec); updateCode(tSec);
 }, {passive:true});
 </script>
 </body>
